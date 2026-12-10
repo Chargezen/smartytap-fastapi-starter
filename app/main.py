@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import logging
 import os
 import time
 import uuid
@@ -17,14 +18,21 @@ from pydantic import BaseModel, EmailStr, Field
 
 load_dotenv()
 
-API_BASE_URL = os.getenv("SMARTYTAP_API_BASE_URL", "https://api.chargezen.com").rstrip("/")
+logger = logging.getLogger("smartytap")
+
+API_BASE_URL = os.getenv("SMARTYTAP_API_BASE_URL", "https://api.chargezen.com/v1").rstrip("/")
+KEY_ID = os.getenv("SMARTYTAP_KEY_ID", "").strip()
 API_KEY = os.getenv("SMARTYTAP_API_KEY", "").strip()
 FROM_EMAIL = os.getenv("SMARTYTAP_FROM_EMAIL", "notifications@yourdomain.com").strip()
 REPLY_TO = os.getenv("SMARTYTAP_REPLY_TO", "").strip()
 WEBHOOK_SECRET = os.getenv("SMARTYTAP_WEBHOOK_SECRET", "").strip()
 WEBHOOK_TOLERANCE_SECONDS = 300
 
-app = FastAPI(title="SmartyTap FastAPI Starter", version="1.0.0")
+app = FastAPI(title="SmartyTap FastAPI Starter", version="1.1.0")
+
+# Demo only: webhook ids already handled, kept in memory. This set grows without bound and is lost on restart,
+# and each process has its own. In production, store handled ids in your database or Redis (with a TTL of a few
+# days: Chargezen retries a delivery for about 4.4 hours, always with the same webhook-id).
 SEEN_WEBHOOK_IDS: set[str] = set()
 
 
@@ -35,18 +43,37 @@ class SignupRequest(BaseModel):
     plan: str = Field(default="starter", max_length=64)
 
 
-def _auth_headers(idempotency_key: str) -> dict[str, str]:
-    if not API_KEY:
-        raise HTTPException(status_code=500, detail="SMARTYTAP_API_KEY is not configured")
-    return {
+def _client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=15.0)
+
+
+def _auth_headers(idempotency_key: str | None = None) -> dict[str, str]:
+    """Every request carries both parts of the API key: its key ID and its secret."""
+    if not (KEY_ID and API_KEY):
+        raise HTTPException(status_code=500, detail="Set SMARTYTAP_KEY_ID and SMARTYTAP_API_KEY")
+    headers = {
+        "X-Chargezen-Key-Id": KEY_ID,
         "Authorization": f"Bearer {API_KEY}",
         "Content-Type": "application/json",
-        "Idempotency-Key": idempotency_key,
     }
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
+    return headers
+
+
+def _error_message(res: httpx.Response) -> str:
+    """Email errors are {"error": "message"}; events and people errors are {"error": {"code", "message", "failure"}}."""
+    try:
+        error = res.json().get("error")
+    except ValueError:
+        return res.text
+    if isinstance(error, dict):
+        return f"{error.get('code')}: {error.get('message')}"
+    return str(error)
 
 
 async def send_welcome_email(signup: SignupRequest, idempotency_key: str) -> dict[str, Any]:
-    """Send a transactional welcome email over HTTPS (works on Railway/Render where port 25 is blocked)."""
+    """Send a transactional welcome email over HTTPS (works on hosts that block outbound SMTP ports)."""
     message: dict[str, Any] = {
         "from": FROM_EMAIL,
         "to": [str(signup.email)],
@@ -55,6 +82,7 @@ async def send_welcome_email(signup: SignupRequest, idempotency_key: str) -> dic
         "body_html": f"<p>Hi {signup.name},</p><p>Your <strong>{signup.plan}</strong> workspace is live.</p>",
         "source_record_type": "user_signup",
         "source_record_id": signup.user_id,
+        # Resending with the same idempotency_key returns the first send (HTTP 200, duplicate: true).
         "idempotency_key": idempotency_key,
         "lane_type": "application_service",
         "metadata": {"user_id": signup.user_id, "plan": signup.plan, "flow": "welcome"},
@@ -62,19 +90,27 @@ async def send_welcome_email(signup: SignupRequest, idempotency_key: str) -> dic
     if REPLY_TO:
         message["reply_to"] = [REPLY_TO]
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        res = await client.post(
-            f"{API_BASE_URL}/api/v1/external/email/messages",
-            headers=_auth_headers(idempotency_key),
-            json={"message": message},
-        )
+    try:
+        async with _client() as client:
+            res = await client.post(
+                f"{API_BASE_URL}/email/messages",
+                headers=_auth_headers(),
+                json={"message": message},
+            )
+    except httpx.HTTPError as error:
+        # Retrying with the same idempotency_key is safe: a send that did go through comes back as 200.
+        raise HTTPException(status_code=502, detail=f"Could not reach the Chargezen API: {error}") from error
+    # 201 = queued, 200 = already sent with this idempotency_key, 202 = held for approval.
     if res.status_code not in (200, 201, 202):
-        raise HTTPException(status_code=res.status_code, detail=res.text)
+        raise HTTPException(
+            status_code=502,
+            detail={"chargezen_status": res.status_code, "error": _error_message(res)},
+        )
     return res.json()
 
 
 async def track_signup_event(signup: SignupRequest, idempotency_key: str) -> None:
-    """Post a Custom Event to SmartyTap to trigger visual onboarding flows."""
+    """Record a custom event; flows that start on "Custom event" (user_signed_up) run for this person."""
     payload = {
         "events": [
             {
@@ -85,13 +121,19 @@ async def track_signup_event(signup: SignupRequest, idempotency_key: str) -> Non
             }
         ]
     }
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        res = await client.post(
-            f"{API_BASE_URL}/api/v1/external/events",
-            headers=_auth_headers(f"evt-{idempotency_key}"),
-            json=payload,
-        )
-        res.raise_for_status()
+    try:
+        async with _client() as client:
+            res = await client.post(
+                f"{API_BASE_URL}/events",
+                headers=_auth_headers(f"evt-{idempotency_key}"),
+                json=payload,
+            )
+    except httpx.HTTPError as error:
+        logger.error("Could not reach the Chargezen API for /events: %s", error)
+        return
+    if res.status_code != 202:
+        # Runs as a background task, so log instead of failing the request that already answered.
+        logger.error("SmartyTap /events refused (HTTP %s): %s", res.status_code, _error_message(res))
 
 
 def verify_standard_webhook(
@@ -102,7 +144,7 @@ def verify_standard_webhook(
     secret: str,
     now_ts: int | None = None,
 ) -> bool:
-    """Verify Standard Webhooks (whsec_<base64>) signature emitted by Chargezen WebhookEndpoint."""
+    """Verify a Standard Webhooks (whsec_<base64>) signature on a Chargezen webhook delivery."""
     if not (webhook_id and webhook_timestamp and webhook_signature and secret):
         return False
     try:
@@ -153,10 +195,15 @@ async def smartytap_webhook(request: Request) -> dict[str, Any]:
         return {"received": True, "duplicate": True, "webhook_id": webhook_id}
     SEEN_WEBHOOK_IDS.add(webhook_id)
 
+    # Body: {"id", "type", "timestamp", "data"}. Email events carry data.email.{id, message_id, idempotency_key,
+    # from, to}; email.bounced adds data.bounce.{type, reason}.
     event = await request.json()
+    data = event.get("data") or {}
+    email = data.get("email") or {}
     return {
         "received": True,
         "duplicate": False,
         "webhook_id": webhook_id,
         "event_type": event.get("type"),
+        "idempotency_key": email.get("idempotency_key"),
     }
